@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-systemd-random-seed: systemd random seed component model.
 //!
 //! Real implementation: seeds, events, validation, deterministic storage.
