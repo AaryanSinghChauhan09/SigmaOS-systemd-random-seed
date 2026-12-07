@@ -1,240 +1,208 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-systemd-random-seed: systemd random seed component model.
+//! SigmaOS-systemd-random-seed: systemd random seed file management.
 //!
-//! Real implementation: seeds, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! systemd-random-seed(8) semantics:
+//! - Loads `/var/lib/systemd/random-seed` into the kernel RNG early in
+//!   boot (via RNDADDENTROPY ioctl — modeled here as file ops since
+//!   we avoid libc/ioctl).
+//! - Saves a fresh seed at shutdown so next boot has fresh entropy.
+//! - Size: typically 512 bytes (file may be smaller; nonzero required).
+//! - VM images: QEMU `-object rng-random,filename=/var/lib/systemd/random-seed`
+//!   passes host entropy to guests.
+//! - Seed must contain at least one nonzero byte to be useful.
+//!
+//! Env: `SIGMAOS_RANDOM_SEED` (path override).
 
-use std::collections::BTreeMap;
-use std::fmt;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Seed {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Default seed path.
+pub const DEFAULT_SEED_PATH: &str = "/var/lib/systemd/random-seed";
+
+/// Recommended seed size (systemd uses 512 bytes).
+pub const SEED_SIZE: usize = 512;
+
+/// Minimum useful seed size.
+pub const MIN_SEED_SIZE: usize = 8;
+
+fn seed_path() -> PathBuf {
+    std::env::var("SIGMAOS_RANDOM_SEED")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_SEED_PATH))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Info about a seed file.
+#[derive(Debug, Clone)]
+pub struct SeedInfo {
+    /// File size in bytes.
+    pub size: usize,
+    /// Whether file exists.
+    pub exists: bool,
+    /// Whether all bytes are zero (useless seed).
+    pub all_zero: bool,
+    /// Whether size meets minimum.
+    pub big_enough: bool,
+    /// First 4 bytes hex (for display, not secret).
+    pub head_hex: String,
 }
 
-#[derive(Debug)]
-pub enum SystemdRandomSeedError {
-    EmptySeedName,
-    DuplicateSeed(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Inspect the seed file.
+pub fn inspect() -> io::Result<SeedInfo> {
+    let path = seed_path();
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let all_zero = bytes.iter().all(|&b| b == 0);
+            let head: String = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
+            Ok(SeedInfo {
+                size: bytes.len(),
+                exists: true,
+                all_zero,
+                big_enough: bytes.len() >= MIN_SEED_SIZE,
+                head_hex: head,
+            })
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SeedInfo {
+            size: 0,
+            exists: false,
+            all_zero: true,
+            big_enough: false,
+            head_hex: String::new(),
+        }),
+        Err(e) => Err(e),
+    }
 }
 
-impl fmt::Display for SystemdRandomSeedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySeedName => write!(f, "seed name must not be empty"),
-            Self::DuplicateSeed(id) => write!(f, "duplicate seed {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+/// Validate a seed buffer: nonzero + minimum size.
+pub fn validate_seed(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < MIN_SEED_SIZE {
+        return Err(format!(
+            "seed too small: {} < {} bytes",
+            bytes.len(),
+            MIN_SEED_SIZE
+        ));
+    }
+    if bytes.iter().all(|&b| b == 0) {
+        return Err("seed is all zeros — no entropy".into());
+    }
+    Ok(())
+}
+
+/// Generate a seed from /dev/urandom.
+pub fn generate_seed(size: usize) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut f = fs::File::open("/dev/urandom")?;
+    let mut buf = vec![0u8; size];
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// Save a seed file atomically (tmp + rename), mode 0600.
+pub fn save_seed(bytes: &[u8]) -> io::Result<()> {
+    validate_seed(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let path = seed_path();
+    let tmp = path.with_extension("seed.tmp");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Load seed bytes.
+pub fn load_seed() -> io::Result<Vec<u8>> {
+    fs::read(seed_path())
+}
+
+/// systemd boot-time behavior: load seed → kernel RNG.
+/// Returns true if seed was loaded (nonzero bytes present).
+pub fn boot_load() -> io::Result<bool> {
+    let bytes = load_seed()?;
+    match validate_seed(&bytes) {
+        Ok(()) => Ok(true),
+        Err(_) => Ok(false),
     }
 }
 
-impl std::error::Error for SystemdRandomSeedError {}
-
-pub struct SystemdRandomSeed {
-    pub name: String,
-    seeds: BTreeMap<String, Seed>,
-    events: BTreeMap<String, Event>,
+/// systemd shutdown-time behavior: write fresh seed.
+pub fn shutdown_save(size: usize) -> io::Result<()> {
+    let seed = generate_seed(size)?;
+    save_seed(&seed)
 }
 
-impl SystemdRandomSeed {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            seeds: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
+/// Estimate entropy quality: fraction of nonzero bytes.
+pub fn nonzero_fraction(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
     }
-
-    pub fn add_seed(&mut self, item: Seed) -> Result<(), SystemdRandomSeedError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemdRandomSeedError::EmptySeedName);
-        }
-        let id = item.id.clone();
-        if self.seeds.contains_key(&id) {
-            return Err(SystemdRandomSeedError::DuplicateSeed(id.clone()));
-        }
-        self.seeds.insert(id, item);
-        Ok(())
-    }
-
-    pub fn seed_count(&self) -> usize {
-        self.seeds.len()
-    }
-
-    pub fn get_seed(&self, id: &str) -> Option<&Seed> {
-        self.seeds.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemdRandomSeedError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemdRandomSeedError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn seeds(&self) -> impl Iterator<Item = &Seed> {
-        self.seeds.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.seeds.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemdRandomSeedError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemdRandomSeedError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemdRandomSeedError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_seed(Seed {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
-    }
+    bytes.iter().filter(|&&b| b != 0).count() as f64 / bytes.len() as f64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_seed(id: &str, name: &str) -> Seed {
-        Seed {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+    #[test]
+    fn validate() {
+        assert!(validate_seed(&[0u8; 4]).is_err()); // too small
+        assert!(validate_seed(&[0u8; 16]).is_err()); // all zero
+        assert!(validate_seed(&[1u8; 16]).is_ok());
+        assert!(validate_seed(&vec![0u8; 511].into_iter().chain([1]).collect::<Vec<_>>()).is_ok());
+    }
+
+    #[test]
+    fn generate() {
+        let s = generate_seed(64).unwrap();
+        assert_eq!(s.len(), 64);
+        assert!(nonzero_fraction(&s) > 0.9);
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rng-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("random-seed");
+        std::env::set_var("SIGMAOS_RANDOM_SEED", &path);
+        let seed: Vec<u8> = (0..64).map(|i| (i * 7 % 256) as u8).collect();
+        save_seed(&seed).unwrap();
+        let loaded = load_seed().unwrap();
+        assert_eq!(loaded, seed);
+        // mode check
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
+        let info = inspect().unwrap();
+        assert!(info.exists);
+        assert!(info.big_enough);
+        std::env::remove_var("SIGMAOS_RANDOM_SEED");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemdRandomSeed::new("SystemdRandomSeed");
-        assert_eq!(m.name, "SystemdRandomSeed");
-        assert_eq!(m.seed_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn inspect_missing() {
+        std::env::set_var("SIGMAOS_RANDOM_SEED", "/nonexistent/seed-xyz");
+        let info = inspect().unwrap();
+        assert!(!info.exists);
+        std::env::remove_var("SIGMAOS_RANDOM_SEED");
     }
 
     #[test]
-    fn test_add_seed() {
-        let mut m = SystemdRandomSeed::new("SystemdRandomSeed");
-        m.add_seed(sample_seed("a1", "Alpha")).unwrap();
-        assert_eq!(m.seed_count(), 1);
-        assert!(m.get_seed("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemdRandomSeed::new("SystemdRandomSeed");
-        assert!(m.add_seed(sample_seed("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemdRandomSeed::new("SystemdRandomSeed");
-        m.add_seed(sample_seed("x", "One")).unwrap();
-        assert!(m.add_seed(sample_seed("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SystemdRandomSeed::new("SystemdRandomSeed");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn live_seed() {
+        // may be permission-denied (root-owned 0600) — just report
+        match inspect() {
+            Ok(i) => eprintln!(
+                "seed: exists={} size={} all_zero={} head={}",
+                i.exists, i.size, i.all_zero, i.head_hex
+            ),
+            Err(e) => eprintln!("seed: unreadable ({e})"),
+        }
     }
 }

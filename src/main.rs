@@ -1,164 +1,107 @@
-//! SigmaOS-systemd-random-seed — CLI over the persistent seed store.
+//! SigmaOS-systemd-random-seed — random seed CLI.
 //!
 //! Commands:
-//!   seed add <id> <name> [kind] [detail]
-//!   seed list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   status          inspect seed file
+//!   boot            simulate boot-load (report validity)
+//!   save            generate fresh seed + save (shutdown behavior)
+//!   load            print seed info
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_RANDOM_SEED_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-random-seed.db`.
+//! Env: SIGMAOS_RANDOM_SEED.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use systemd_random_seed::{Event, Seed, SystemdRandomSeed};
+use systemd_random_seed::{
+    boot_load, generate_seed, inspect, load_seed, nonzero_fraction, save_seed, shutdown_save,
+    SEED_SIZE,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-systemd-random-seed: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-random-seed [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 seed add <id> <name> [kind] [detail]\n\
-         \x20 seed list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_RANDOM_SEED_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-random-seed.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-random-seed.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-random-seed.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-systemd-random-seed <status|boot|save|load> [size]");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match SystemdRandomSeed::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "seed" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_seed(Seed {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    match cmd.as_str() {
+        "status" => match inspect() {
+            Ok(i) => {
+                println!("exists: {}", i.exists);
+                println!("size: {}", i.size);
+                println!("all_zero: {}", i.all_zero);
+                println!("big_enough: {}", i.big_enough);
+                println!("head: {}", i.head_hex);
+                if let Ok(b) = load_seed() {
+                    println!("nonzero_fraction: {:.3}", nonzero_fraction(&b));
                 }
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for it in store.seeds() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+        "boot" => match boot_load() {
+            Ok(true) => {
+                println!("seed loaded (valid)");
+                ExitCode::SUCCESS
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
+            Ok(false) => {
+                println!("no usable seed");
+                ExitCode::from(1)
             }
-            _ => usage(),
+            Err(e) => fail(e),
         },
-        "stats" => {
-            println!("seeds: {}", store.seed_count());
-            println!("events: {}", store.event_count());
+        "save" => {
+            let size: usize = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(SEED_SIZE);
+            match shutdown_save(size) {
+                Ok(()) => {
+                    println!("saved {size}-byte seed");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "gen" => {
+            let size: usize = args
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(SEED_SIZE);
+            match generate_seed(size) {
+                Ok(s) => {
+                    println!("generated {} bytes", s.len());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "write" => {
+            // write provided hex/bytes to seed path
+            let Some(hex) = args.get(1) else {
+                return usage();
+            };
+            let bytes: Result<Vec<u8>, _> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..(i + 2).min(hex.len())], 16))
+                .collect();
+            match bytes {
+                Ok(b) => match save_seed(&b) {
+                    Ok(()) => {
+                        println!("wrote {} bytes", b.len());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                },
+                Err(_) => fail("invalid hex"),
+            }
         }
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }
