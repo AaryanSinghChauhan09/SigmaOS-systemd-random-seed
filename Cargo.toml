@@ -8,3 +8,6 @@ description = "SigmaOS systemd-random-seed component - init_system"
 [lib]
 name = "systemd_random_seed"
 path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"

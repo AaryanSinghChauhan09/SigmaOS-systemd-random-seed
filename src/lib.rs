@@ -3,8 +3,7 @@
 //!
 //! systemd-random-seed(8) semantics:
 //! - Loads `/var/lib/systemd/random-seed` into the kernel RNG early in
-//!   boot (via RNDADDENTROPY ioctl — modeled here as file ops since
-//!   we avoid libc/ioctl).
+//!   boot via the RNDADDENTROPY ioctl on /dev/urandom.
 //! - Saves a fresh seed at shutdown so next boot has fresh entropy.
 //! - Size: typically 512 bytes (file may be smaller; nonzero required).
 //! - VM images: QEMU `-object rng-random,filename=/var/lib/systemd/random-seed`
@@ -119,14 +118,50 @@ pub fn load_seed() -> io::Result<Vec<u8>> {
     fs::read(seed_path())
 }
 
-/// systemd boot-time behavior: load seed → kernel RNG.
-/// Returns true if seed was loaded (nonzero bytes present).
+/// Credit `bytes` to the kernel RNG via the RNDADDENTROPY ioctl.
+#[cfg(unix)]
+fn credit_kernel_rng(bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // asm-generic RNDADDENTROPY ioctl number.
+    const RNDADDENTROPY: libc::c_ulong = 0x4008_5203;
+    // struct rand_pool_info { __u32 entropy_count; __u32 buf_size; __u32 buf[]; }
+    // entropy_count is in bits; report a conservative estimate.
+    let words = bytes.len().div_ceil(4);
+    let mut info: Vec<libc::c_uint> = Vec::with_capacity(2 + words);
+    info.push((bytes.len() * 4) as libc::c_uint);
+    info.push(bytes.len() as libc::c_uint);
+    for chunk in bytes.chunks(4) {
+        let mut w = [0u8; 4];
+        w[..chunk.len()].copy_from_slice(chunk);
+        info.push(u32::from_ne_bytes(w));
+    }
+    let f = fs::OpenOptions::new().write(true).open("/dev/urandom")?;
+    // SAFETY: `info` is a valid rand_pool_info buffer for the duration of
+    // the call; the kernel only reads it.
+    let rc = unsafe { libc::ioctl(f.as_raw_fd(), RNDADDENTROPY, info.as_ptr()) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// systemd boot-time behavior: load seed → credit kernel RNG.
+/// Returns true if a valid seed was loaded into the kernel.
 pub fn boot_load() -> io::Result<bool> {
     let bytes = load_seed()?;
-    match validate_seed(&bytes) {
-        Ok(()) => Ok(true),
-        Err(_) => Ok(false),
+    if validate_seed(&bytes).is_err() {
+        return Ok(false);
     }
+    #[cfg(unix)]
+    credit_kernel_rng(&bytes)?;
+    #[cfg(not(unix))]
+    return Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "RNDADDENTROPY requires unix",
+    ));
+    #[cfg(unix)]
+    Ok(true)
 }
 
 /// systemd shutdown-time behavior: write fresh seed.

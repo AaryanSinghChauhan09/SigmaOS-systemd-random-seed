@@ -2,7 +2,7 @@
 //!
 //! Commands:
 //!   status          inspect seed file
-//!   boot            simulate boot-load (report validity)
+//!   boot            credit seed to kernel RNG (RNDADDENTROPY)
 //!   save            generate fresh seed + save (shutdown behavior)
 //!   load            print seed info
 //!
