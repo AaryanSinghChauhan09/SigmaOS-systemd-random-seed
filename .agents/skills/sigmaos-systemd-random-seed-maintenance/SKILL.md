@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-random-seed-maintenance
-description: Maintain SigmaOS-systemd-random-seed (system): systemd random seed
+description: "Maintain SigmaOS-systemd-random-seed (system): systemd random seed"
 ---
 
 # SigmaOS-systemd-random-seed Maintenance & Parity Skill
