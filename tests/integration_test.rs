@@ -1,10 +1,11 @@
-// Integration test for SigmaOS-systemd-random-seed
-// Verifies the crate builds and links as a dependency.
-#![allow(unused_imports)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 
-use systemd_random_seed as _;
+use systemd_random_seed::validate_seed;
 
 #[test]
-fn crate_links_and_runs() {
-    assert_eq!(2 + 2, 4);
+fn validate_seed_rejects_empty_and_accepts_full_seed() {
+    // Arrange & Act & Assert
+    assert!(validate_seed(&[]).is_err());
+    assert!(validate_seed(&vec![0x42u8; 512]).is_ok());
 }
