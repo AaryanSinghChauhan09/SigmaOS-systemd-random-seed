@@ -7,7 +7,7 @@ description = "systemd random seed"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-systemd-random-seed"]
 depends_on = []
 
 [maturity]
