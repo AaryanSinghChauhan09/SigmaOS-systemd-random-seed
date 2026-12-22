@@ -3,7 +3,7 @@ name = "SigmaOS-systemd-random-seed"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS systemd-random-seed component - init_system"
+description = "systemd random seed"
 
 [lib]
 name = "systemd_random_seed"
