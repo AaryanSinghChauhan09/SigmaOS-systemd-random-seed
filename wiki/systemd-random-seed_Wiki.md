@@ -4,7 +4,7 @@ systemd random seed
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-random-seed`
 - **Maturity:** Implemented
 - **Language:** rust
 
