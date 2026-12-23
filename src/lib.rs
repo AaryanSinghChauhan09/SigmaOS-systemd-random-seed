@@ -181,6 +181,10 @@ pub fn nonzero_fraction(bytes: &[u8]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Tests mutate the process-global SIGMAOS_RANDOM_SEED; serialize them.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn validate() {
@@ -199,6 +203,7 @@ mod tests {
 
     #[test]
     fn save_load_roundtrip() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("rng-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("random-seed");
@@ -223,6 +228,7 @@ mod tests {
 
     #[test]
     fn inspect_missing() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("SIGMAOS_RANDOM_SEED", "/nonexistent/seed-xyz");
         let info = inspect().unwrap();
         assert!(!info.exists);
