@@ -8,11 +8,11 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-systemd-random-seed
 - **Description:** systemd random seed
-- **Implementation:** Rust — 3 source file(s), ~361 LOC + 1 shell script(s), ~78 LOC
+- **Implementation:** Rust — 3 source file(s), ~367 LOC + 1 shell script(s), ~78 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 3
-- **Last commit:** fix: define root before repo_of so check resolves deps under set -u (2026-12-22)
-- **Working tree:** clean
+- **Last commit:** test: serialize SIGMAOS_RANDOM_SEED env mutation across tests (2026-12-23)
+- **Working tree:** 1 uncommitted change(s)
 
 ## Connection status
 
